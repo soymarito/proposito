@@ -155,6 +155,21 @@
             border-color: #334155 !important;
             color: #e2e8f0 !important;
         }
+        .live-interim-box {
+            background: rgba(16, 185, 129, 0.08);
+            border: 1px dashed rgba(16, 185, 129, 0.5);
+            color: #065f46;
+        }
+        body.dark-mode .live-interim-box {
+            background: rgba(16, 185, 129, 0.14) !important;
+            border-color: rgba(52, 211, 153, 0.45) !important;
+            color: #a7f3d0 !important;
+        }
+        body.dark-mode .inapp-warning {
+            background: rgba(120, 53, 15, 0.35) !important;
+            border-color: rgba(251, 191, 36, 0.45) !important;
+            color: #fde68a !important;
+        }
     </style>
 </head>
 <body class="text-slate-800 antialiased pb-20">
@@ -192,6 +207,20 @@
                 Da el primer paso para conectar tus <strong>talentos innatos</strong> con tus <strong>pasiones</strong> antes de tu sesión de diagnóstico con <strong>Coach Juan Daniel</strong>.
             </p>
         </header>
+
+        <!-- Aviso automático si se abre desde navegador interno de Instagram / TikTok / Facebook -->
+        <div id="inAppBrowserWarning" class="hidden inapp-warning rounded-2xl p-4 mb-5 bg-amber-50 border border-amber-300 text-amber-950 text-xs sm:text-sm shadow-sm">
+            <div class="flex items-start gap-3">
+                <i class="fa-solid fa-triangle-exclamation text-amber-500 text-lg mt-0.5 flex-shrink-0"></i>
+                <div class="flex-1 leading-relaxed">
+                    <strong class="block mb-0.5">¿Abriste este enlace desde Instagram, Facebook o TikTok?</strong>
+                    Los navegadores internos de las redes sociales a veces limitan el micrófono. Para dictar por voz sin cortes, toca los <strong>tres puntitos (⋮)</strong> arriba a la derecha y elige <strong>"Abrir en Chrome / Safari"</strong>, o usa el micrófono de tu teclado directamente en cada cuadro.
+                </div>
+                <button id="dismissInAppWarningBtn" type="button" class="text-amber-700 hover:text-amber-900 p-1 flex-shrink-0" aria-label="Cerrar aviso">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+        </div>
 
         <!-- DATOS DEL PARTICIPANTE & PROGRESO -->
         <div class="glass-card rounded-2xl p-5 mb-6 border border-emerald-200/80">
@@ -535,9 +564,35 @@
             const allFieldIds = [...f1Ids, ...f2Ids, 'sintesis'];
 
             const participantInput = document.getElementById('participantName');
+
+            // Detección de entorno (móvil / Android / navegador interno de redes sociales)
+            const userAgent = navigator.userAgent || '';
+            const isInAppBrowser = /Instagram|FBAN|FBAV|TikTok|BytedanceWebview|musical_ly|LinkedInApp|Line\/|Twitter|MicroMessenger/i.test(userAgent);
+            const isAndroid = /Android/i.test(userAgent);
+
+            const inAppWarningEl = document.getElementById('inAppBrowserWarning');
+            if (isInAppBrowser && inAppWarningEl) {
+                inAppWarningEl.classList.remove('hidden');
+            }
+            const dismissInAppBtn = document.getElementById('dismissInAppWarningBtn');
+            if (dismissInAppBtn && inAppWarningEl) {
+                dismissInAppBtn.addEventListener('click', () => inAppWarningEl.classList.add('hidden'));
+            }
+
+            // Estado del motor de dictado por voz (Web Speech API Pro)
             let recognition = null;
             let isRecording = false;
+            let userRequestedStop = false;
             let activeTargetTextarea = null;
+            let activeTargetId = null;
+            let currentInterimText = '';
+            let lastCommittedNorm = '';
+            let lastCommittedAt = 0;
+            let restartTimer = null;
+            let stopRescueTimer = null;
+            let consecutiveErrors = 0;
+            let wakeLock = null;
+            let processedResultIndices = new Set();
 
             function showToast(message, type = 'info', duration = 3000) {
                 const container = document.getElementById('toast-container');
@@ -597,73 +652,340 @@
                 });
             });
 
-            // Dictado por Voz
-            function initSpeechRecognition() {
-                const SpeechRecognitionAPI = window.SpeechRecognition || window.webkitSpeechRecognition;
-                if (!SpeechRecognitionAPI) return null;
-                const instance = new SpeechRecognitionAPI();
-                instance.lang = 'es-ES';
-                instance.continuous = true;
-                instance.interimResults = false;
+            // === MOTOR DE DICTADO POR VOZ PRO (Auto-reinicio, Anti-duplicado Móvil, Vista en Vivo + Rescate, Wake Lock) ===
 
-                instance.onresult = (event) => {
-                    let finalTranscript = '';
-                    for (let i = event.resultIndex; i < event.results.length; ++i) {
-                        if (event.results[i].isFinal) finalTranscript += event.results[i][0].transcript;
+            // Crear caja de vista previa en vivo debajo de cada bloque de micrófono
+            document.querySelectorAll('.btn-mic').forEach(btn => {
+                const targetId = btn.dataset.target;
+                const btnRow = btn.parentElement;
+                if (btnRow && !document.getElementById(`interim-${targetId}`)) {
+                    const interimDiv = document.createElement('div');
+                    interimDiv.id = `interim-${targetId}`;
+                    interimDiv.className = 'live-interim-box hidden mt-2 px-3 py-2 rounded-xl text-xs leading-relaxed flex items-start gap-2';
+                    interimDiv.innerHTML = '<span class="inline-block w-2 h-2 rounded-full bg-emerald-500 animate-pulse mt-1 flex-shrink-0"></span><div class="flex-1"><span class="font-bold uppercase tracking-wider text-[10px] mr-1.5 opacity-80">En vivo:</span><span class="interim-text italic">Escuchando tu voz... habla tranquilo.</span></div>';
+                    btnRow.insertAdjacentElement('afterend', interimDiv);
+                }
+            });
+
+            async function requestWakeLock() {
+                if ('wakeLock' in navigator) {
+                    try {
+                        wakeLock = await navigator.wakeLock.request('screen');
+                    } catch (err) {
+                        wakeLock = null;
                     }
-                    if (activeTargetTextarea && finalTranscript) {
-                        const currentVal = activeTargetTextarea.value.trim();
-                        activeTargetTextarea.value = currentVal.length > 0 ? currentVal + ' ' + finalTranscript.trim() : finalTranscript.trim();
-                        saveProgress();
-                        updateProgressCounters();
-                    }
-                };
-                instance.onerror = () => { if (isRecording) stopRecordingUI(); };
-                instance.onend = () => { if (isRecording) stopRecordingUI(); };
-                return instance;
+                }
             }
 
-            function stopRecordingUI() {
+            async function releaseWakeLock() {
+                if (wakeLock) {
+                    try {
+                        await wakeLock.release();
+                    } catch (err) {}
+                    wakeLock = null;
+                }
+            }
+
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible' && isRecording && !userRequestedStop) {
+                    requestWakeLock();
+                }
+            });
+
+            function normalizeSpeechText(str) {
+                return (str || '').toLowerCase().replace(/\s+/g, ' ').trim();
+            }
+
+            function appendTranscriptSafely(rawText) {
+                if (!activeTargetTextarea) return;
+                let textToAppend = (rawText || '').replace(/\s+/g, ' ').trim();
+                if (!textToAppend) return;
+
+                const now = Date.now();
+                const norm = normalizeSpeechText(textToAppend);
+                const currentVal = activeTargetTextarea.value.trim();
+                const currentNorm = normalizeSpeechText(currentVal);
+
+                // Filtro anti-duplicado para Chrome Android / reinicios rápidos
+                if (now - lastCommittedAt < 5000) {
+                    if (norm === lastCommittedNorm || currentNorm.endsWith(norm)) {
+                        return;
+                    }
+                    // Si el motor reenvía el fragmento anterior extendido con nuevas palabras, anexar solo la parte nueva
+                    if (lastCommittedNorm && norm.startsWith(lastCommittedNorm + ' ')) {
+                        const extraPart = textToAppend.slice(lastCommittedNorm.length).trim();
+                        if (!extraPart) return;
+                        textToAppend = extraPart;
+                    }
+                }
+
+                activeTargetTextarea.value = currentVal.length > 0
+                    ? currentVal + ' ' + textToAppend
+                    : textToAppend;
+                activeTargetTextarea.scrollTop = activeTargetTextarea.scrollHeight;
+
+                lastCommittedNorm = normalizeSpeechText(textToAppend);
+                lastCommittedAt = now;
+
+                saveProgress();
+                updateProgressCounters();
+            }
+
+            function updateLiveInterimUI(text) {
+                if (!activeTargetId) return;
+                const box = document.getElementById(`interim-${activeTargetId}`);
+                if (!box) return;
+                const span = box.querySelector('.interim-text');
+                if (span) {
+                    span.textContent = text && text.trim()
+                        ? text.trim()
+                        : 'Escuchando tu voz... habla tranquilo.';
+                }
+            }
+
+            function showActiveRecordingUI(buttonEl, targetId) {
+                buttonEl.classList.add('recording-active');
+                buttonEl.innerHTML = '<i class="fa-solid fa-pause"></i> <span>Pausar / Detener</span>';
+                const indicator = document.getElementById(`recording-${targetId}`);
+                if (indicator) {
+                    indicator.classList.remove('hidden');
+                    indicator.classList.add('flex');
+                }
+                const interimBox = document.getElementById(`interim-${targetId}`);
+                if (interimBox) {
+                    interimBox.classList.remove('hidden');
+                    const span = interimBox.querySelector('.interim-text');
+                    if (span) span.textContent = 'Escuchando tu voz... habla tranquilo.';
+                }
+            }
+
+            function resetRecordingUI() {
                 isRecording = false;
+                activeTargetId = null;
+                activeTargetTextarea = null;
+                currentInterimText = '';
                 document.querySelectorAll('.btn-mic').forEach(btn => {
                     btn.classList.remove('recording-active');
                     const targetTa = document.getElementById(btn.dataset.target);
                     const hasText = targetTa && targetTa.value.trim().length > 0;
-                    btn.innerHTML = hasText 
+                    const defaultLabel = btn.dataset.target === 'sintesis' ? 'Grabar reflexión' : 'Grabar respuesta';
+                    btn.innerHTML = hasText
                         ? '<i class="fa-solid fa-microphone"></i> <span>Continuar grabando</span>'
-                        : '<i class="fa-solid fa-microphone"></i> <span>Grabar respuesta</span>';
+                        : `<i class="fa-solid fa-microphone"></i> <span>${defaultLabel}</span>`;
                 });
                 document.querySelectorAll('.recording-indicator').forEach(ind => {
                     ind.classList.add('hidden');
                     ind.classList.remove('flex');
                 });
+                document.querySelectorAll('.live-interim-box').forEach(box => {
+                    box.classList.add('hidden');
+                });
+            }
+
+            function rescuePendingAndFinish(showSavedToast = false) {
+                if (stopRescueTimer) {
+                    clearTimeout(stopRescueTimer);
+                    stopRescueTimer = null;
+                }
+                if (restartTimer) {
+                    clearTimeout(restartTimer);
+                    restartTimer = null;
+                }
+                if (currentInterimText && currentInterimText.trim()) {
+                    appendTranscriptSafely(currentInterimText);
+                    currentInterimText = '';
+                }
+                releaseWakeLock();
+                resetRecordingUI();
+                if (showSavedToast) {
+                    showToast('Grabación guardada sin perder audio.', 'success', 1800);
+                }
+            }
+
+            function initSpeechRecognition() {
+                const SpeechRecognitionAPI = window.SpeechRecognition || window.webkitSpeechRecognition;
+                if (!SpeechRecognitionAPI) return null;
+
+                const instance = new SpeechRecognitionAPI();
+                instance.lang = 'es-AR';
+                // En Android, continuous=false + auto-reinicio evita congelamientos y duplicaciones históricas de Chrome móvil
+                instance.continuous = !isAndroid;
+                instance.interimResults = true;
+                instance.maxAlternatives = 1;
+
+                instance.onstart = () => {
+                    consecutiveErrors = 0;
+                };
+
+                instance.onresult = (event) => {
+                    consecutiveErrors = 0;
+                    let newlyFinalized = '';
+                    let interimTranscript = '';
+
+                    for (let i = event.resultIndex; i < event.results.length; ++i) {
+                        const res = event.results[i];
+                        const chunk = (res[0] && res[0].transcript) ? res[0].transcript.trim() : '';
+                        if (!chunk) continue;
+
+                        if (res.isFinal) {
+                            if (!processedResultIndices.has(i)) {
+                                processedResultIndices.add(i);
+                                newlyFinalized += (newlyFinalized ? ' ' : '') + chunk;
+                            }
+                        } else {
+                            interimTranscript += (interimTranscript ? ' ' : '') + chunk;
+                        }
+                    }
+
+                    if (newlyFinalized) {
+                        appendTranscriptSafely(newlyFinalized);
+                    }
+                    currentInterimText = interimTranscript;
+                    updateLiveInterimUI(interimTranscript);
+                };
+
+                instance.onerror = (event) => {
+                    const errCode = event.error;
+                    // Pausas para pensar: NO cortar la grabación
+                    if (errCode === 'no-speech') {
+                        return;
+                    }
+                    if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
+                        userRequestedStop = true;
+                        showToast('Permiso de micrófono denegado. Revisa los permisos del navegador o ábrelo en Chrome/Safari.', 'error', 4500);
+                        rescuePendingAndFinish(false);
+                        return;
+                    }
+                    if (errCode === 'audio-capture') {
+                        userRequestedStop = true;
+                        showToast('No se detectó un micrófono disponible en tu dispositivo.', 'error', 4000);
+                        rescuePendingAndFinish(false);
+                        return;
+                    }
+                    if (errCode === 'aborted' && userRequestedStop) {
+                        return;
+                    }
+
+                    // Errores transitorios (ej. red): permitir reintentos controlados
+                    consecutiveErrors++;
+                    if (consecutiveErrors >= 5) {
+                        userRequestedStop = true;
+                        showToast('El servicio de voz se interrumpió. Verifica tu conexión o usa el micrófono de tu teclado.', 'error', 4500);
+                        rescuePendingAndFinish(false);
+                    }
+                };
+
+                instance.onend = () => {
+                    // Rescatar cualquier frase en progreso que el navegador haya dejado sin marcar como final
+                    if (currentInterimText && currentInterimText.trim()) {
+                        appendTranscriptSafely(currentInterimText);
+                        currentInterimText = '';
+                    }
+
+                    // Si el usuario NO pidió detener, auto-reiniciar para grabaciones largas (30-60+ min)
+                    if (isRecording && !userRequestedStop) {
+                        if (restartTimer) clearTimeout(restartTimer);
+                        restartTimer = setTimeout(() => {
+                            if (!isRecording || userRequestedStop) return;
+                            try {
+                                processedResultIndices.clear();
+                                recognition = initSpeechRecognition();
+                                if (recognition) {
+                                    recognition.start();
+                                    updateLiveInterimUI('');
+                                }
+                            } catch (err) {
+                                consecutiveErrors++;
+                                if (consecutiveErrors >= 5) {
+                                    userRequestedStop = true;
+                                    rescuePendingAndFinish(false);
+                                }
+                            }
+                        }, isAndroid ? 140 : 200);
+                    } else {
+                        const wasGracefulStop = Boolean(stopRescueTimer);
+                        rescuePendingAndFinish(wasGracefulStop);
+                    }
+                };
+
+                return instance;
+            }
+
+            function startRecordingFor(buttonEl, targetId, textarea) {
+                userRequestedStop = false;
+                consecutiveErrors = 0;
+                currentInterimText = '';
+                processedResultIndices.clear();
+                activeTargetId = targetId;
+                activeTargetTextarea = textarea;
+
+                recognition = initSpeechRecognition();
+                if (!recognition) {
+                    showToast('No se pudo iniciar el micrófono en este navegador.', 'error', 3500);
+                    resetRecordingUI();
+                    return;
+                }
+
+                try {
+                    recognition.start();
+                    isRecording = true;
+                    showActiveRecordingUI(buttonEl, targetId);
+                    requestWakeLock();
+                    showToast('Escuchando... habla sin apuro (puedes hacer pausas para pensar).', 'brand', 2400);
+                } catch (err) {
+                    console.error('Error al iniciar dictado:', err);
+                    rescuePendingAndFinish(false);
+                    showToast('No se pudo activar el micrófono. Intenta nuevamente.', 'error', 3000);
+                }
+            }
+
+            function requestGracefulStop(showSavedToast = true) {
+                if (userRequestedStop && stopRescueTimer) return;
+                userRequestedStop = true;
+                if (restartTimer) {
+                    clearTimeout(restartTimer);
+                    restartTimer = null;
+                }
+                if (recognition) {
+                    try {
+                        recognition.stop();
+                    } catch (err) {}
+                }
+                // Dar hasta 450 ms al navegador para entregar el último bloque final; si no llega, rescatamos el texto en vivo
+                if (stopRescueTimer) clearTimeout(stopRescueTimer);
+                stopRescueTimer = setTimeout(() => {
+                    rescuePendingAndFinish(showSavedToast);
+                }, 450);
             }
 
             document.querySelectorAll('.btn-mic').forEach(button => {
                 button.addEventListener('click', function() {
                     if (!('webkitSpeechRecognition' in window || 'SpeechRecognition' in window)) {
-                        showToast('Usa Chrome, Edge o Safari para dictar por voz.', 'error', 3500);
+                        showToast('Tu navegador no soporta dictado directo. Ábrelo en Chrome/Safari o usa el micrófono de tu teclado.', 'error', 4500);
                         return;
                     }
                     const targetId = this.dataset.target;
                     const textarea = document.getElementById(targetId);
-                    const indicator = document.getElementById(`recording-${targetId}`);
 
                     if (isRecording) {
-                        if (recognition) recognition.stop();
-                        stopRecordingUI();
-                        showToast('Grabación guardada.', 'info', 1500);
+                        const clickedSameButton = (activeTargetId === targetId);
+                        if (clickedSameButton) {
+                            requestGracefulStop(true);
+                        } else {
+                            // El usuario tocó grabar en otra pregunta: rescatar la anterior y arrancar en la nueva
+                            userRequestedStop = true;
+                            if (restartTimer) clearTimeout(restartTimer);
+                            if (recognition) {
+                                recognition.onend = null;
+                                recognition.onresult = null;
+                                recognition.onerror = null;
+                                try { recognition.stop(); } catch (err) {}
+                            }
+                            rescuePendingAndFinish(false);
+                            startRecordingFor(this, targetId, textarea);
+                        }
                     } else {
-                        activeTargetTextarea = textarea;
-                        recognition = initSpeechRecognition();
-                        if (!recognition) return;
-                        try {
-                            recognition.start();
-                            isRecording = true;
-                            this.classList.add('recording-active');
-                            this.innerHTML = '<i class="fa-solid fa-pause"></i> <span>Pausar / Detener</span>';
-                            if (indicator) { indicator.classList.remove('hidden'); indicator.classList.add('flex'); }
-                        } catch (err) { stopRecordingUI(); }
+                        startRecordingFor(this, targetId, textarea);
                     }
                 });
             });
